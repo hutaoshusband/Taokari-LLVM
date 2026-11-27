@@ -80,6 +80,7 @@ bool valueEscapes(Instruction *Inst);
 void fixStack(Function *f);
 CallBase *fixEH(CallBase *CB,
                 const DenseMap<BasicBlock *, ColorVector> *Precolored = nullptr);
+Instruction *getPHIIncomingInsertionPoint(BasicBlock *Pred);
 void LowerConstantExpr(Function &F);
 void collectConstantStringUser(GlobalVariable *CString,
                                SmallPtrSetImpl<GlobalVariable *> &Users);

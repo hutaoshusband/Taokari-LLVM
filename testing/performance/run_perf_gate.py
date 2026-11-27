@@ -4,7 +4,8 @@ Compiles the baseline corpus cases plain and obfuscated (default IR stack,
 level 4) and verifies every obfuscated run matches the plain run's
 stdout/stderr/exit before any measurement counts. Compile-time and size use
 the median of --samples obfuscated builds (per-compile RNG jitters binary
-size ~6%); runtime is best-of --rounds. Ratios are checked against
+size ~6%); runtime is best-of --rounds with interleaved plain and protected
+launches. Ratios are checked against
 testing/performance/baseline.json with per-metric relative tolerances
 (Windows: compile +40%, runtime +20%, size +30% plus an absolute runtime
 floor +0.25; Linux: compile +40%, runtime +75%, size +40%, no floor —
@@ -66,7 +67,8 @@ def compile_case(harness, clang, case, obf: bool, level: int):
     harness.MODE_DRIVER["default"] = clang
     start = time.perf_counter()
     exe = harness.compile_case(clang, case, "default", obfuscate=obf,
-                               level=level if obf else None)
+                               level=level if obf else None,
+                               artifact_suffix="" if obf else "_plain")
     return exe, time.perf_counter() - start
 
 
@@ -94,16 +96,23 @@ def run_best(harness, exe, rounds, ref=None):
 def measure(harness, clang, case, level: int, rounds: int, samples: int) -> dict:
     plain_exe, p_compile = compile_case(harness, clang, case, False, level)
     p_size = plain_exe.stat().st_size
-    p_best, p_run = run_best(harness, plain_exe, rounds)
-    ref = (p_run.returncode, p_run.stdout, p_run.stderr)
     o_compiles, o_sizes = [], []
-    o_best = None
+    p_best = o_best = float("inf")
+    ref = None
     for i in range(samples):
         obf_exe, o_compile = compile_case(harness, clang, case, True, level)
         o_compiles.append(o_compile)
         o_sizes.append(obf_exe.stat().st_size)
         if i == 0:
-            o_best, _ = run_best(harness, obf_exe, rounds, ref)
+            # Pair launches after compilation so startup timing samples see
+            # comparable scheduling and filesystem conditions.
+            for _ in range(rounds):
+                p_elapsed, p_run = run_best(harness, plain_exe, 1)
+                if ref is None:
+                    ref = (p_run.returncode, p_run.stdout, p_run.stderr)
+                o_elapsed, _ = run_best(harness, obf_exe, 1, ref)
+                p_best = min(p_best, p_elapsed)
+                o_best = min(o_best, o_elapsed)
         else:
             # Fresh RNG keys can expose failures in any sample. Validate it
             # before the next compile overwrites this executable; keep the
@@ -135,6 +144,14 @@ def self_test() -> int:
             assert "output mismatch" in str(exc)
         else:
             raise AssertionError("later randomized sample was not checked")
+
+    plain_exe, obf_exe = Path(__file__), BASELINE
+    harness.run = Mock(return_value=good)
+    with patch.object(sys.modules[__name__], "compile_case",
+                      side_effect=[(plain_exe, 1.0), (obf_exe, 2.0)]):
+        measure(harness, None, None, 4, rounds=2, samples=1)
+    assert [args[0] for args, _ in harness.run.call_args_list] == [
+        [str(plain_exe)], [str(obf_exe)], [str(plain_exe)], [str(obf_exe)]]
 
     assert norm("ptr 0x7ff61234ab90 end") == "ptr 0xADDR end"
     assert norm("no addresses here")

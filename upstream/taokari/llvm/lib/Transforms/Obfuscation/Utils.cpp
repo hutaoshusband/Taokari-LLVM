@@ -382,14 +382,26 @@ CallBase *fixEH(CallBase *CB,
   return NewCall;
 }
 
+Instruction *getPHIIncomingInsertionPoint(BasicBlock *Pred) {
+  Instruction *Term = Pred->getTerminator();
+  // A catchswitch must be the first non-PHI instruction in its block.
+  if (!isa<CatchSwitchInst>(Term))
+    return Term;
+  BasicBlock &Entry = Pred->getParent()->getEntryBlock();
+  if (auto *MustTail = Entry.getTerminatingMustTailCall())
+    return MustTail;
+  if (auto *Deopt = Entry.getTerminatingDeoptimizeCall())
+    return Deopt;
+  return Entry.getTerminator();
+}
+
 void LowerConstantExpr(Function &F) {
   SmallPtrSet<Instruction *, 8> WorkList;
 
   for (inst_iterator It = inst_begin(F), E = inst_end(F); It != E; ++It) {
     Instruction *I = &*It;
 
-    if (isa<LandingPadInst>(I) || isa<CatchPadInst>(I) || isa<
-          CatchSwitchInst>(I) || isa<CatchReturnInst>(I))
+    if (I->isEHPad() || isa<CatchReturnInst>(I))
       continue;
     if (auto *II = dyn_cast<IntrinsicInst>(I)) {
       if (II->getIntrinsicID() == Intrinsic::eh_typeid_for) {
@@ -409,14 +421,20 @@ void LowerConstantExpr(Function &F) {
     WorkList.erase(*It);
 
     if (PHINode *PHI = dyn_cast<PHINode>(I)) {
+      SmallDenseMap<BasicBlock *, Instruction *, 4> Lowered;
       for (unsigned int i = 0; i < PHI->getNumIncomingValues(); ++i) {
-        Instruction *TI = PHI->getIncomingBlock(i)->getTerminator();
-        if (ConstantExpr *CE = dyn_cast<
-          ConstantExpr>(PHI->getIncomingValue(i))) {
-          Instruction *NewInst = CE->getAsInstruction();
-          NewInst->insertBefore(TI->getIterator());
-          PHI->setIncomingValue(i, NewInst);
-          WorkList.insert(NewInst);
+        if (auto *CE = dyn_cast<ConstantExpr>(PHI->getIncomingValue(i))) {
+          BasicBlock *Pred = PHI->getIncomingBlock(i);
+          // Parallel CFG edges from one predecessor must share a PHI value.
+          auto [It, Inserted] = Lowered.try_emplace(Pred, nullptr);
+          if (Inserted) {
+            Instruction *NewInst = CE->getAsInstruction();
+            NewInst->insertBefore(
+                getPHIIncomingInsertionPoint(Pred)->getIterator());
+            WorkList.insert(NewInst);
+            It->second = NewInst;
+          }
+          PHI->setIncomingValue(i, It->second);
         }
       }
     } else {
@@ -434,20 +452,20 @@ void LowerConstantExpr(Function &F) {
 
 void collectConstantStringUser(GlobalVariable *CString,
                                SmallPtrSetImpl<GlobalVariable *> &Users) {
-  SmallPtrSet<Value *, 16> Visited;
-  SmallVector<Value *, 16> ToVisit;
+  SmallPtrSet<Constant *, 16> Visited;
+  SmallVector<Constant *, 16> ToVisit;
 
   ToVisit.push_back(CString);
   while (!ToVisit.empty()) {
-    Value *V = ToVisit.pop_back_val();
-    if (Visited.count(V) > 0)
+    Constant *V = ToVisit.pop_back_val();
+    if (!Visited.insert(V).second)
       continue;
-    Visited.insert(V);
-    for (Value *User : V->users()) {
+    // A global initializer can only be reached through other constants.
+    for (User *User : V->users()) {
       if (auto *GV = dyn_cast<GlobalVariable>(User)) {
         Users.insert(GV);
-      } else {
-        ToVisit.push_back(User);
+      } else if (auto *C = dyn_cast<Constant>(User)) {
+        ToVisit.push_back(C);
       }
     }
   }
@@ -503,6 +521,7 @@ bool expandConstantExpr(Function &F) {
       auto InsertPt = IsPhi
                         ? F.getEntryBlock().getFirstInsertionPt()
                         : I.getIterator();
+      SmallDenseMap<ConstantExpr *, Instruction *, 4> Expanded;
       for (unsigned i = 0; i < I.getNumOperands(); ++i) {
         if (CI && CI->isBundleOperand(i)) {
           continue;
@@ -512,10 +531,13 @@ bool expandConstantExpr(Function &F) {
         }
         auto Opr = I.getOperand(i);
         if (auto CEP = dyn_cast<ConstantExpr>(Opr)) {
-          IRB.SetInsertPoint(InsertPt);
-          auto CEPInst = CEP->getAsInstruction();
-          IRB.Insert(CEPInst);
-          I.setOperand(i, CEPInst);
+          Instruction *Uncached = nullptr;
+          Instruction *&Cached = IsPhi ? Expanded[CEP] : Uncached;
+          if (!Cached) {
+            IRB.SetInsertPoint(InsertPt);
+            Cached = IRB.Insert(CEP->getAsInstruction());
+          }
+          I.setOperand(i, Cached);
           Changed = true;
         }
       }

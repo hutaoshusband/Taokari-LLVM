@@ -19,7 +19,43 @@ PHI = r'''
 @s = private constant [16 x i8] c"phi-edge-secret\00"
 @t = private constant [17 x i8] c"phi-other-secret\00"
 @bundle = internal constant { ptr, i32 } { ptr @s, i32 17 }
+@count = internal global i32 71
+@fallback = internal global i32 29
 declare i32 @puts(ptr)
+
+define i32 @parallel(i32 %n) noinline optnone {
+entry:
+  switch i32 %n, label %other [ i32 1, label %merge
+                               i32 2, label %merge ]
+other:
+  br label %merge
+merge:
+  %p = phi ptr [getelementptr ([16 x i8], ptr @s, i64 0, i64 1), %entry],
+               [getelementptr ([16 x i8], ptr @s, i64 0, i64 1), %entry],
+               [@s, %other]
+  %g = phi ptr [@count, %entry], [@count, %entry], [@fallback, %other]
+  %q = phi ptr [@bundle, %entry], [@bundle, %entry], [@bundle, %other]
+  %r = call i32 @puts(ptr %p)
+  %str = load ptr, ptr %q
+  %printed = call i32 @puts(ptr %str)
+  %v = load i32, ptr %g
+  ret i32 %v
+}
+
+define i32 @parallel_constants(i1 %left, i1 %flag) noinline optnone {
+entry:
+  br i1 %left, label %duplicate, label %other
+duplicate:
+  br i1 %flag, label %merge, label %merge
+other:
+  br label %merge
+merge:
+  %i = phi i32 [71, %duplicate], [71, %duplicate], [29, %other]
+  %f = phi double [2.0, %duplicate], [2.0, %duplicate], [3.0, %other]
+  %n = fptosi double %f to i32
+  %r = add i32 %i, %n
+  ret i32 %r
+}
 
 define ptr @choose(i32 %n) noinline optnone {
 entry:
@@ -70,7 +106,17 @@ define i32 @main(i32 %argc, ptr %argv) {
   %b = call i32 @puts(ptr %q)
   %j = call ptr @join_use(i32 %argc)
   %c = call i32 @puts(ptr %j)
-  ret i32 0
+  %pval = call i32 @parallel(i32 %argc)
+  %first = icmp ult i32 %argc, 3
+  %expected = select i1 %first, i32 71, i32 29
+  %flag = icmp eq i32 %argc, 1
+  %const = call i32 @parallel_constants(i1 %first, i1 %flag)
+  %expectedconst = select i1 %first, i32 73, i32 32
+  %bad1 = icmp ne i32 %pval, %expected
+  %bad2 = icmp ne i32 %const, %expectedconst
+  %bad = or i1 %bad1, %bad2
+  %exit = zext i1 %bad to i32
+  ret i32 %exit
 }
 '''
 
@@ -145,7 +191,10 @@ def main() -> int:
             src.write_text(source, encoding="utf-8")
             native = work / tp.exe_name(f"{name}-plain")
             checked([str(tp.CLANG), str(src), "-O0", "-o", str(native)], vs=True)
-            inputs = ([], ["other-edge"]) if name == "phi" else ([],)
+            inputs = (([], ["parallel-edge"], ["other-edge", "extra"])
+                      if name == "phi" else ([],))
+            extra = (["-mllvm", "-taokari-indgv", "-mllvm", "-taokari-cie",
+                      "-mllvm", "-taokari-cfe"] if name == "phi" else [])
             refs = [checked([str(native), *args]).stdout for args in inputs]
             for level, heap in ((1, False), (3, False), (3, True)):
                 cfg = work / "cse.json"
@@ -157,10 +206,13 @@ def main() -> int:
                     ir = work / "protected.ll"
                     checked([str(tp.CLANG), str(src), "-O0", "-S", "-emit-llvm",
                              "-fno-discard-value-names", "-mllvm", "-taokari-cse",
-                             "-mllvm", f"-taokari-cfg={cfg}", "-o", str(ir)])
+                             "-mllvm", f"-taokari-cfg={cfg}", *extra, "-o", str(ir)])
                     checked([str(opt), "-passes=verify", "-disable-output", str(ir)])
                     text = ir.read_text(encoding="utf-8")
                     assert "EncryptedStringTable" in text, "CSE did not run"
+                    if name == "phi":
+                        entry = text.split("@parallel(", 1)[1].split("\nother:", 1)[0]
+                        assert entry.count("call void @__global_variable_initializer_bundle(") == 1
                     if name == "musttail":
                         assert "musttail call" in text, "musttail was dropped"
                     # Freeze the transformed IR; exercise both backend opt levels.

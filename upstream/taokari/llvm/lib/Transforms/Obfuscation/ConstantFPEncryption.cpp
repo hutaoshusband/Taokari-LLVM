@@ -193,6 +193,7 @@ struct ConstantFPEncryption : public FunctionPass {
       auto GEP = dyn_cast<GetElementPtrInst>(I);
       auto PHI = dyn_cast<PHINode>(I);
 
+      SmallDenseMap<BasicBlock *, Value *, 4> DecryptedIncoming;
       for (unsigned i = 0; i < I->getNumOperands(); ++i) {
         if (CI && CI->isBundleOperand(i)) {
           continue;
@@ -207,8 +208,18 @@ struct ConstantFPEncryption : public FunctionPass {
             continue;
           }
 
-          auto InsertPoint =
-              PHI ? PHI->getIncomingBlock(i)->getTerminator() : I;
+          Instruction *InsertPoint = I;
+          Value **Incoming = nullptr;
+          if (PHI) {
+            BasicBlock *Pred = PHI->getIncomingBlock(i);
+            auto [It, Inserted] = DecryptedIncoming.try_emplace(Pred, nullptr);
+            if (!Inserted) {
+              PHI->setIncomingValue(i, It->second);
+              continue;
+            }
+            Incoming = &It->second;
+            InsertPoint = Pred->getTerminator();
+          }
           Value *CipherConstant;
           auto CacheIt = DedupCache.find(CFP);
           if (CacheIt != DedupCache.end()) {
@@ -221,10 +232,12 @@ struct ConstantFPEncryption : public FunctionPass {
                                              opt.volatileSeed(),
                                              opt.constDecryptorMBA());
           }
-          if (PHI)
+          if (PHI) {
+            *Incoming = CipherConstant;
             PHI->setIncomingValue(i, CipherConstant);
-          else
+          } else {
             I->setOperand(i, CipherConstant);
+          }
         }
       }
     }

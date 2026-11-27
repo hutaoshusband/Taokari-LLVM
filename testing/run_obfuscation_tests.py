@@ -498,14 +498,15 @@ def compile_case(
     rtti: bool = False,
     extra_flags: tuple[str, ...] = (),
     max_preset: bool = False,
+    artifact_suffix: str = "",
 ) -> Path:
     output_root = os.environ.get("TAOKARI_TEST_OUTPUT_ROOT")
     case_root = Path(output_root) / case.name if output_root else case_path(case.name)
     # Per-invocation dirs: concurrent harness runs (e.g. the perf gate) share
     # case roots, and a sibling rmtree deleting obj/ mid-compile turns clang's
     # obj.tmp rename into ENOENT.
-    build = case_root / f"build_{os.getpid()}"
-    obj = case_root / f"obj_{os.getpid()}"
+    build = case_root / f"build_{os.getpid()}{artifact_suffix}"
+    obj = case_root / f"obj_{os.getpid()}{artifact_suffix}"
     shutil.rmtree(build, ignore_errors=True)
     shutil.rmtree(obj, ignore_errors=True)
     build.mkdir(parents=True, exist_ok=True)

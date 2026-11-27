@@ -33,6 +33,7 @@ struct ConstantIntEncryption : public FunctionPass {
   ObfuscationOptions *ArgsOptions;
 
   DenseMap<Function *, SmallPtrSet<Instruction *, 16>> FunctionModifyIRs;
+  SmallVector<GlobalValue *, 16> RetainedPoolPages;
   std::mt19937_64                                      RNG;
 
   ConstantIntEncryption(ObfuscationOptions *argsOptions) : FunctionPass(ID) {
@@ -52,6 +53,7 @@ struct ConstantIntEncryption : public FunctionPass {
   }
 
   bool doInitialization(Module &M) override {
+    RetainedPoolPages.clear();
     bool Changed = false;
     auto &Counters = taokariPassCounters("ConstantIntEncryption");
     for (auto &F : M) {
@@ -111,6 +113,15 @@ struct ConstantIntEncryption : public FunctionPass {
       }
     }
     return Changed;
+  }
+
+  bool doFinalization(Module &M) override {
+    if (RetainedPoolPages.empty())
+      return false;
+    // Rebuild llvm.compiler.used once for all function pools in the module.
+    appendToCompilerUsed(M, RetainedPoolPages);
+    RetainedPoolPages.clear();
+    return true;
   }
 
   bool runOnFunction(Function &F) override {
@@ -260,8 +271,7 @@ struct ConstantIntEncryption : public FunctionPass {
       PTA.PtrEncKey = PoolPtrEncKey;
       PTA.FakeEntries = chooseFakeEntryCount(RNG, 1);
       createPageTable(PTA);
-      for (GlobalVariable *GV : PoolPageTable)
-        appendToCompilerUsed(*F.getParent(), {GV});
+      RetainedPoolPages.append(PoolPageTable.begin(), PoolPageTable.end());
     }
 
     auto resolvePoolBase = [&](IRBuilder<NoFolder> &B, Function *Host,
@@ -435,6 +445,7 @@ struct ConstantIntEncryption : public FunctionPass {
       auto GEP = dyn_cast<GetElementPtrInst>(I);
       auto PHI = dyn_cast<PHINode>(I);
 
+      SmallDenseMap<BasicBlock *, Value *, 4> DecryptedIncoming;
       for (unsigned i = 0; i < I->getNumOperands(); ++i) {
         if (CI && CI->isBundleOperand(i)) {
           continue;
@@ -452,8 +463,18 @@ struct ConstantIntEncryption : public FunctionPass {
             continue;
           }
 
-          auto InsertPoint =
-              PHI ? PHI->getIncomingBlock(i)->getTerminator() : I;
+          Instruction *InsertPoint = I;
+          Value **Incoming = nullptr;
+          if (PHI) {
+            BasicBlock *Pred = PHI->getIncomingBlock(i);
+            auto [It, Inserted] = DecryptedIncoming.try_emplace(Pred, nullptr);
+            if (!Inserted) {
+              PHI->setIncomingValue(i, It->second);
+              continue;
+            }
+            Incoming = &It->second;
+            InsertPoint = Pred->getTerminator();
+          }
           Value *CipherConstant;
           if (UsePool && PoolGV) {
             auto &Entry = Pool[CTI];
@@ -512,10 +533,12 @@ struct ConstantIntEncryption : public FunctionPass {
                                                opt.constDecryptorMBA());
             }
           }
-          if (PHI)
+          if (PHI) {
+            *Incoming = CipherConstant;
             PHI->setIncomingValue(i, CipherConstant);
-          else
+          } else {
             I->setOperand(i, CipherConstant);
+          }
         }
       }
     }

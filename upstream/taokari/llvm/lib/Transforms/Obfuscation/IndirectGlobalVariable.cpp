@@ -329,6 +329,8 @@ struct IndirectGlobalVariable : public FunctionPass {
         continue;
       }
 
+      auto *PHI = dyn_cast<PHINode>(Inst);
+      SmallDenseMap<BasicBlock *, Value *, 4> DecryptedIncoming;
       for (unsigned i = 0; i < Inst->getNumOperands(); ++i) {
         if (GlobalVariable *GV = dyn_cast<
           GlobalVariable>(Inst->getOperand(i))) {
@@ -336,10 +338,18 @@ struct IndirectGlobalVariable : public FunctionPass {
             continue;
           }
 
-          auto PHI = dyn_cast<PHINode>(Inst);
-          auto InsertPoint = PHI
-                               ? PHI->getIncomingBlock(i)->getTerminator()
-                               : Inst;
+          Instruction *InsertPoint = Inst;
+          Value **Incoming = nullptr;
+          if (PHI) {
+            BasicBlock *Pred = PHI->getIncomingBlock(i);
+            auto [It, Inserted] = DecryptedIncoming.try_emplace(Pred, nullptr);
+            if (!Inserted) {
+              PHI->setIncomingValue(i, It->second);
+              continue;
+            }
+            Incoming = &It->second;
+            InsertPoint = getPHIIncomingInsertionPoint(Pred);
+          }
 
           Value *GVPtr;
           auto   CacheIt = GVDedupCache.find(GV);
@@ -367,10 +377,12 @@ struct IndirectGlobalVariable : public FunctionPass {
             GVPtr = buildPageTableDecryptIR(buildDecrypt);
           }
 
-          if (PHI)
+          if (PHI) {
+            *Incoming = GVPtr;
             PHI->setIncomingValue(i, GVPtr);
-          else
+          } else {
             Inst->replaceUsesOfWith(GV, GVPtr);
+          }
           RunOnFuncChanged = true;
         }
       }

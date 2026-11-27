@@ -1253,7 +1253,9 @@ Function *StringEncryption::buildSharedDecryptFunction(
   PHINode *LastDecrypted = IRB.CreatePHI(PlainEltTy, 2);
   LastDecrypted->addIncoming(Constant::getNullValue(PlainEltTy), Enter);
 
-  Value *KeyIdx = IRB.CreateURem(LoopCounter, KeyElemSizeArg);
+  // Advance through the same key schedule without a divide per character.
+  PHINode *KeyIdx = IRB.CreatePHI(I32Ty, 2, "strenc.key.index");
+  KeyIdx->addIncoming(IRB.getInt32(0), Enter);
 
   Value *KeyChar = nullptr;
   if (!IsUTF16) {
@@ -1401,6 +1403,11 @@ Function *StringEncryption::buildSharedDecryptFunction(
   Value *NewCounter =
       IRB.CreateAdd(LoopCounter, IRB.getInt32(1), "", true, true);
   LoopCounter->addIncoming(NewCounter, LoopEnd);
+  Value *NextKeyIdx = IRB.CreateAdd(KeyIdx, IRB.getInt32(1));
+  KeyIdx->addIncoming(
+      IRB.CreateSelect(IRB.CreateICmpEQ(NextKeyIdx, KeyElemSizeArg),
+                       IRB.getInt32(0), NextKeyIdx),
+      LoopEnd);
 
   Value *Cond = IRB.CreateICmpEQ(NewCounter, DataSizeArg);
   IRB.CreateCondBr(Cond, UpdateDecStatus, LoopBody);
@@ -1769,37 +1776,36 @@ bool StringEncryption::processConstantStringUse(Function *F) {
     DecryptedGV.clear();
     for (Instruction &Inst : BB) {
       if (PHINode *PHI = dyn_cast<PHINode>(&Inst)) {
+        SmallPtrSet<BasicBlock *, 4> Initialized;
         for (unsigned int i = 0; i < PHI->getNumIncomingValues(); ++i) {
           if (GlobalVariable *GV =
                   dyn_cast<GlobalVariable>(PHI->getIncomingValue(i))) {
             auto Iter1 = CSPEntryMap.find(GV);
             auto Iter2 = CSUserMap.find(GV);
-            // A PHI operand is used on its incoming edge, not in the PHI's
-            // block. Never share the block-local decrypt cache across edges,
-            // or replace all equal incoming operands after initializing just
-            // one predecessor: the other path would read an untouched buffer.
-            Instruction *InsertPoint =
-                PHI->getIncomingBlock(i)->getTerminator();
-            // A catchswitch is both an EH pad and a terminator: no call can
-            // precede it. Initialize the shared buffer in the function entry
-            // instead, where it dominates the edge without a funclet bundle.
-            if (isa<CatchSwitchInst>(InsertPoint))
-              InsertPoint = &*F->getEntryBlock().getFirstInsertionPt();
-            IRBuilder<> IRB(InsertPoint);
+            if (Iter1 == CSPEntryMap.end() && Iter2 == CSUserMap.end())
+              continue;
+            // Separate predecessors need their own initialization. Parallel
+            // edges from one predecessor share the same original PHI value.
+            BasicBlock *Pred = PHI->getIncomingBlock(i);
+            bool FirstIncoming = Initialized.insert(Pred).second;
             if (Iter2 != CSUserMap.end()) {
               CSUser *User = Iter2->second;
-              fixEH(IRB.CreateCall(User->InitFunc, {User->DecGV}), EHColorMap);
+              if (FirstIncoming) {
+                IRBuilder<> IRB(getPHIIncomingInsertionPoint(Pred));
+                fixEH(IRB.CreateCall(User->InitFunc, {User->DecGV}), EHColorMap);
+              }
               PHI->setIncomingValue(i, User->DecGV);
-              MaybeDeadGlobalVars.insert(GV);
-              Changed = true;
-            } else if (Iter1 != CSPEntryMap.end()) {
+            } else {
               CSPEntry *Entry = Iter1->second;
-              Value *Data = nullptr;
-              Value *OutBuf = emitDecrypt(IRB, Entry, Data, false);
-              PHI->setIncomingValue(i, OutBuf);
-              MaybeDeadGlobalVars.insert(GV);
-              Changed = true;
+              if (FirstIncoming) {
+                IRBuilder<> IRB(getPHIIncomingInsertionPoint(Pred));
+                Value *Data = nullptr;
+                emitDecrypt(IRB, Entry, Data, false);
+              }
+              PHI->setIncomingValue(i, Entry->DecGV);
             }
+            MaybeDeadGlobalVars.insert(GV);
+            Changed = true;
           }
         }
       } else {

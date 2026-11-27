@@ -12,7 +12,10 @@ import _taokari_portable as tp
 
 SOURCE = r'''
 @s = private constant [10 x i8] c"eh-secret\00"
-@bundle = internal constant { ptr, i32 } { ptr @s, i32 11 }
+@bundle = internal constant { ptr, i32 } {
+  ptr getelementptr ([10 x i8], ptr @s, i64 0, i64 1), i32 11
+}
+@count = internal global i32 11
 declare i32 @__CxxFrameHandler3(...)
 declare void @may_throw()
 
@@ -22,15 +25,18 @@ entry:
 dispatch:
   %cs = catchswitch within none [label %handler] unwind to caller
 handler:
-  %p = phi ptr [@s, %dispatch]
+  %p = phi ptr [getelementptr ([10 x i8], ptr @s, i64 0, i64 1), %dispatch]
   %u = phi ptr [@bundle, %dispatch]
+  %g = phi ptr [@count, %dispatch]
   %cp = catchpad within %cs [ptr null, i32 64, ptr null]
   %q = load ptr, ptr %u
   %v = load i8, ptr %p
   %w = load i8, ptr %q
   %same = icmp eq i8 %v, %w
   %value = zext i8 %v to i32
-  %r = select i1 %same, i32 %value, i32 0
+  %n = load i32, ptr %g
+  %sum = add i32 %value, %n
+  %r = select i1 %same, i32 %sum, i32 0
   catchret from %cp to label %exit
 normal:
   ret i32 0
@@ -42,7 +48,7 @@ exit:
 DRIVER = r'''
 extern "C" int test();
 extern "C" void may_throw() { throw 17; }
-int main() { return test() == 'e' ? 0 : 7; }
+int main() { return test() == 'h' + 11 ? 0 : 7; }
 '''
 
 
@@ -76,7 +82,7 @@ def main() -> int:
             for variant in range(3):
                 ir = work / "protected.ll"
                 checked([str(tp.CLANG), str(src), "-O0", "-S", "-emit-llvm",
-                         "-mllvm", "-taokari-cse", "-mllvm",
+                         "-mllvm", "-taokari-cse", "-mllvm", "-taokari-indgv", "-mllvm",
                          f"-taokari-cfg={cfg}", "-o", str(ir)])
                 text = ir.read_text(encoding="utf-8")
                 assert "catchswitch" in text and "EncryptedStringTable" in text
